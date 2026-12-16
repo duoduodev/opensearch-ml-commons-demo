@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect and provision an OpenSearch-provided local embedding model."""
+"""Inspect OpenSearch models and provision a local embedding model."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,10 +27,12 @@ def load_dotenv() -> None:
     path = ROOT / ".env"
     if not path.exists():
         return
+
     for raw_line in path.read_text().splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
+
         key, value = line.split("=", 1)
         key = key.strip()
         if not os.environ.get(key):
@@ -44,11 +47,15 @@ def selected_model() -> dict[str, Any]:
     name = os.getenv("LOCAL_MODEL_NAME")
     if not name:
         raise SystemExit("Set LOCAL_MODEL_NAME in .env (see .env.example).")
+
     for model in catalog():
         if model["name"] == name:
             return model
+
     choices = "\n  ".join(model["name"] for model in catalog())
-    raise SystemExit(f"Unknown LOCAL_MODEL_NAME={name!r}. Available names:\n  {choices}")
+    raise SystemExit(
+        f"Unknown LOCAL_MODEL_NAME={name!r}. Available names:\n  {choices}"
+    )
 
 
 def connection() -> tuple[str, str]:
@@ -56,10 +63,11 @@ def connection() -> tuple[str, str]:
     missing = [key for key in required if not os.getenv(key)]
     if missing:
         raise SystemExit(f"Missing environment variables: {', '.join(missing)}")
+
     url = os.environ["OPENSEARCH_URL"].rstrip("/")
-    token = base64.b64encode(
-        f"{os.environ['OPENSEARCH_USERNAME']}:{os.environ['OPENSEARCH_PASSWORD']}".encode()
-    ).decode()
+    username = os.environ["OPENSEARCH_USERNAME"]
+    password = os.environ["OPENSEARCH_PASSWORD"]
+    token = base64.b64encode(f"{username}:{password}".encode()).decode()
     return url, f"Basic {token}"
 
 
@@ -70,14 +78,21 @@ def request(method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         f"{url}{path}",
         data=payload,
         method=method,
-        headers={"Authorization": authorization, "Content-Type": "application/json"},
+        headers={
+            "Authorization": authorization,
+            "Content-Type": "application/json",
+        },
     )
     try:
-        with urllib.request.urlopen(req, context=ssl.create_default_context()) as response:
+        with urllib.request.urlopen(
+            req, context=ssl.create_default_context()
+        ) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
         detail = error.read().decode(errors="replace")
-        raise SystemExit(f"OpenSearch returned HTTP {error.code}: {detail}") from error
+        raise SystemExit(
+            f"OpenSearch returned HTTP {error.code}: {detail}"
+        ) from error
 
 
 def cluster_models() -> list[dict[str, Any]]:
@@ -100,23 +115,51 @@ def cluster_models() -> list[dict[str, Any]]:
     ]
 
 
+def inspect_model(model_id: str) -> dict[str, Any]:
+    model = request("GET", f"/_plugins/_ml/models/{quote(model_id, safe='')}")
+    connector_id = model.get("connector_id")
+    result = {
+        "model_id": model_id,
+        "name": model.get("name"),
+        "function": model.get("function_name"),
+        "state": model.get("model_state"),
+        "connector_id": connector_id,
+    }
+
+    if connector_id:
+        connector = request(
+            "GET", f"/_plugins/_ml/connectors/{quote(connector_id, safe='')}"
+        )
+        parameters = connector.get("parameters") or {}
+        result.update(
+            {
+                "LLM_REMOTE_MODEL_NAME": model.get("name"),
+                "LLM_CONNECTOR_NAME": connector.get("name"),
+                "endpoint": parameters.get("endpoint"),
+                "gateway_model": parameters.get("model"),
+            }
+        )
+
+    return result
+
+
 def wait_for_task(task_id: str) -> dict[str, Any]:
     while True:
         task = request("GET", f"/_plugins/_ml/tasks/{task_id}")
         state = task.get("state")
         print(f"Task {task_id}: {state}", file=sys.stderr)
+
         if state in TERMINAL_STATES:
             if state != "COMPLETED":
                 raise SystemExit(json.dumps(task, indent=2))
             return task
+
         time.sleep(2)
 
 
 def register(model: dict[str, Any]) -> str:
     existing = [
-        item
-        for item in cluster_models()
-        if item["name"] == model["name"]
+        item for item in cluster_models() if item["name"] == model["name"]
     ]
     if existing:
         model_id = existing[0]["model_id"]
@@ -135,7 +178,9 @@ def register(model: dict[str, Any]) -> str:
     task = wait_for_task(result["task_id"])
     model_id = task.get("model_id")
     if not model_id:
-        raise SystemExit(f"Registration completed without a model_id:\n{json.dumps(task, indent=2)}")
+        raise SystemExit(
+            f"Registration completed without a model_id:\n{json.dumps(task, indent=2)}"
+        )
     return model_id
 
 
@@ -146,12 +191,12 @@ def deploy(model_id: str) -> None:
 
 def test_embedding(model: dict[str, Any], text: str) -> None:
     existing = [
-        item
-        for item in cluster_models()
-        if item["name"] == model["name"]
+        item for item in cluster_models() if item["name"] == model["name"]
     ]
     if not existing:
-        raise SystemExit("The selected model is not registered. Run the provision command first.")
+        raise SystemExit(
+            "The selected model is not registered. Run the provision command first."
+        )
 
     model_id = existing[0]["model_id"]
     result = request(
@@ -205,7 +250,19 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "command",
-        choices=("catalog", "selected", "cluster", "register", "provision", "test"),
+        choices=(
+            "catalog",
+            "selected",
+            "cluster",
+            "inspect-model",
+            "register",
+            "provision",
+            "test",
+        ),
+    )
+    parser.add_argument(
+        "--model-id",
+        help="OpenSearch model ID for the inspect-model command.",
     )
     parser.add_argument(
         "--text",
@@ -217,14 +274,22 @@ def main() -> None:
     if args.command == "catalog":
         print_catalog()
         return
+
     if args.command == "cluster":
         print(json.dumps(cluster_models(), indent=2))
+        return
+
+    if args.command == "inspect-model":
+        if not args.model_id:
+            parser.error("inspect-model requires --model-id")
+        print(json.dumps(inspect_model(args.model_id), indent=2))
         return
 
     model = selected_model()
     if args.command == "selected":
         print(json.dumps(model, indent=2))
         return
+
     if args.command == "test":
         test_embedding(model, args.text)
         return
@@ -232,6 +297,7 @@ def main() -> None:
     model_id = register(model)
     if args.command == "provision":
         deploy(model_id)
+
     print(
         json.dumps(
             {
